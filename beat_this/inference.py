@@ -1,4 +1,7 @@
 import inspect
+import json
+import sys
+from pathlib import Path
 
 import numpy as np
 import soxr
@@ -290,13 +293,30 @@ class Audio2Beats(Audio2Frames):
         device (str): Device to use for inference. Default is "cpu".
         float16 (bool): Whether to use half precision floating point arithmetic. Default is False.
         dbn (bool): Whether to use the madmom DBN for post-processing. Default is False.
+        clean (bool): Whether to fix the beatmap (strict 4/4 starting on a downbeat, double
+            hits removed, missing beats bridged) and quality-gate it. Rejected pieces keep
+            the unfixed output. The report of the last call is in `last_report`. Default is True.
+        **gate_kwargs: Quality gate thresholds, see `beat_this.model.beatmap_fix.GATE_DEFAULTS`.
     """
 
     def __init__(
-        self, checkpoint_path="final0", device="cpu", float16=False, dbn=False
+        self,
+        checkpoint_path="final0",
+        device="cpu",
+        float16=False,
+        dbn=False,
+        clean=True,
+        **gate_kwargs,
     ):
         super().__init__(checkpoint_path, device, float16)
-        self.frames2beats = Postprocessor(type="dbn" if dbn else "minimal")
+        self.frames2beats = Postprocessor(
+            type="dbn" if dbn else "minimal", clean=clean, **gate_kwargs
+        )
+
+    @property
+    def last_report(self):
+        """Quality report of the last processed piece (None if clean=False)."""
+        return self.frames2beats.last_report
 
     def __call__(self, signal, sr):
         beat_logits, downbeat_logits = super().__call__(signal, sr)
@@ -309,7 +329,55 @@ class File2Beats(Audio2Beats):
         return super().__call__(signal, sr)
 
 
+def qc_path(output_path) -> Path:
+    """Path of the quality report written next to a .beats file."""
+    return Path(output_path).with_suffix(".qc.json")
+
+
+def save_beats_and_report(
+    beats, downbeats, report, output_path, audio_path=None, skip_rejected=False
+):
+    """
+    Write the .beats file and, if a report is given, its .qc.json next to it.
+    If the piece was rejected and `skip_rejected` is set, no .beats file is written.
+    Returns True if the .beats file was written.
+    """
+    rejected = report is not None and report["status"] == "rejected"
+    skipped = bool(rejected and skip_rejected)
+    if not skipped:
+        save_beat_tsv(beats, downbeats, output_path)
+    if report is not None:
+        qc = dict(report, skipped=skipped)
+        if audio_path is not None:
+            qc["audio"] = str(audio_path)
+        qc_file = qc_path(output_path)
+        qc_file.parent.mkdir(parents=True, exist_ok=True)
+        qc_file.write_text(json.dumps(qc, indent=2))
+        if rejected:
+            print(
+                f'Beatmap rejected for "{audio_path or output_path}": '
+                f"{', '.join(report['reasons'])}"
+                f"{' (skipped)' if skipped else ' (unfixed output written)'}",
+                file=sys.stderr,
+            )
+    return not skipped
+
+
 class File2File(File2Beats):
+    """
+    Writes the beats of an audio file to a .beats file. With clean=True, also writes a
+    .qc.json quality report next to it. With skip_rejected=True, no .beats file is
+    written for rejected pieces. Returns the quality report (None if clean=False).
+    """
+
+    def __init__(self, *args, skip_rejected=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.skip_rejected = skip_rejected
+
     def __call__(self, audio_path, output_path):
-        downbeats, beats = super().__call__(audio_path)
-        save_beat_tsv(downbeats, beats, output_path)
+        beats, downbeats = super().__call__(audio_path)
+        report = self.last_report
+        save_beats_and_report(
+            beats, downbeats, report, output_path, audio_path, self.skip_rejected
+        )
+        return report

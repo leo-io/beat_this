@@ -15,8 +15,7 @@ try:
 except ImportError:
     tqdm = None
 
-from beat_this.inference import File2File, load_audio
-from beat_this.utils import save_beat_tsv
+from beat_this.inference import File2File, load_audio, save_beats_and_report
 
 
 def get_parser():
@@ -86,7 +85,63 @@ def get_parser():
         action="store_true",
         help="If given, saves the raw activations with a .npy suffix.",
     )
+    parser.add_argument(
+        "--clean",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Fix the beatmap to strict 4/4 starting on a downbeat (double hits removed, missing beats bridged) and quality-gate it, writing a .qc.json report next to each output. Pieces failing the gate keep the unfixed output. Use --no-clean for the plain model output. (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--skip-rejected",
+        action="store_true",
+        help="If given, do not write a .beats file for pieces rejected by the quality gate (their .qc.json is still written).",
+    )
+    parser.add_argument(
+        "--qc-report",
+        type=str,
+        default=None,
+        help="If given, write a tab-separated summary of the quality reports of all processed files to this path.",
+    )
     return parser
+
+
+QC_COLUMNS = [
+    "status",
+    "reasons",
+    "n_beats",
+    "n_bars",
+    "median_ioi",
+    "phase_margin",
+    "phase_agreement",
+    "meter_mode",
+    "irregular_bar_share",
+    "doubles",
+    "filled",
+    "bridged",
+    "unfixed_gaps",
+    "dropped_leading",
+    "dropped_trailing",
+    "dropped_pickup",
+    "skipped",
+]
+
+
+def write_qc_report(rows, path):
+    """Write (audio_path, report) rows as a TSV summary."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\t".join(["file"] + QC_COLUMNS) + "\n")
+        for audio_path, report in rows:
+            values = [str(audio_path)]
+            for col in QC_COLUMNS:
+                v = report.get(col)
+                if col == "reasons":
+                    v = ",".join(v)
+                elif isinstance(v, float):
+                    v = f"{v:.4f}"
+                values.append("" if v is None else str(v))
+            f.write("\t".join(values) + "\n")
 
 
 def derive_output_path(input_path, suffix, append, output=None, parent=None):
@@ -123,6 +178,9 @@ def run(
     gpu,
     float16,
     activations,
+    clean=True,
+    skip_rejected=False,
+    qc_report=None,
 ):
     # determine device
     if torch.cuda.is_available() and gpu >= 0:
@@ -131,22 +189,40 @@ def run(
         device = torch.device("cpu")
 
     # prepare model
-    file2file = File2File(model, device, float16, dbn)
-    if activations:
+    file2file = File2File(
+        checkpoint_path=model,
+        device=device,
+        float16=float16,
+        dbn=dbn,
+        clean=clean,
+        skip_rejected=skip_rejected,
+    )
+    qc_rows = []
 
-        def process(audiofile, outfile):
+    def process(audiofile, outfile):
+        if activations:
             wav, sr = load_audio(audiofile)
             spect = file2file.signal2spect(wav, sr)
             beat_logits, downbeat_logits = file2file.spect2frames(spect)
+            outfile.parent.mkdir(parents=True, exist_ok=True)
             np.save(
                 outfile.with_suffix(".npy"),
                 np.vstack([beat_logits.cpu().numpy(), downbeat_logits.cpu().numpy()]),
             )
             beats, downbeats = file2file.frames2beats(beat_logits, downbeat_logits)
-            save_beat_tsv(beats, downbeats, outfile)
-
-    else:
-        process = file2file
+            report = file2file.last_report
+            written = save_beats_and_report(
+                beats, downbeats, report, outfile, audiofile, skip_rejected
+            )
+        else:
+            report = file2file(audiofile, outfile)
+            written = not (
+                report is not None and report["status"] == "rejected" and skip_rejected
+            )
+        if not written and outfile.exists() and outfile.stat().st_size == 0:
+            outfile.unlink()  # remove the placeholder created by --touch-first
+        if report is not None:
+            qc_rows.append((audiofile, dict(report, skipped=not written)))
 
     # process inputs
     inputs = [Path(item) for item in inputs]
@@ -163,7 +239,11 @@ def run(
         for item in inputs:
             if item.is_dir():
                 for fn in item.rglob("*"):
-                    if not fn.name.endswith(suffix) and not fn.is_dir():
+                    if (
+                        not fn.name.endswith(suffix)
+                        and not fn.name.endswith(".qc.json")
+                        and not fn.is_dir()
+                    ):
                         output_path = derive_output_path(
                             fn, suffix, append, output, parent=item
                         )
@@ -177,6 +257,7 @@ def run(
         for item, output in tasks:
             if touch_first:
                 try:
+                    output.parent.mkdir(parents=True, exist_ok=True)
                     output.touch(exist_ok=not skip_existing)
                 except FileExistsError:
                     continue
@@ -189,6 +270,15 @@ def run(
                     f'Could not process "{item}". Rerun with this file alone for details.',
                     file=sys.stderr,
                 )
+
+    if qc_report is not None and qc_rows:
+        write_qc_report(qc_rows, qc_report)
+        n_rejected = sum(r["status"] == "rejected" for _, r in qc_rows)
+        print(
+            f"Quality report: {len(qc_rows) - n_rejected} ok, {n_rejected} rejected"
+            f" -> {qc_report}",
+            file=sys.stderr,
+        )
 
 
 def main():

@@ -91,7 +91,10 @@ class PLBeatThis(LightningModule):
             )
 
         self.postprocessor = Postprocessor(
-            type="dbn" if use_dbn else "minimal", fps=fps
+            # keep the raw postprocessing so metrics stay comparable to the paper
+            type="dbn" if use_dbn else "minimal",
+            fps=fps,
+            clean=False,
         )
         self.eval_trim_beats = eval_trim_beats
         self.metrics = Metrics(eval_trim_beats=eval_trim_beats)

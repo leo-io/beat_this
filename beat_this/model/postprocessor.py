@@ -5,6 +5,8 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
+from beat_this.model.beatmap_fix import GATE_DEFAULTS, fix_beatmap
+
 
 class Postprocessor:
     """Postprocessor for the beat and downbeat predictions of the model.
@@ -16,15 +18,30 @@ class Postprocessor:
         - minimal: a simple postprocessing that takes the maximum of the framewise predictions,
         and removes adjacent peaks.
         - dbn: a postprocessing based on the Dynamic Bayesian Network proposed by Böck et al.
+    By default (clean=True), the result is then passed through `fix_beatmap`, which
+    returns a strict 4/4 beatmap starting on a downbeat (double hits removed, missing
+    beats bridged), or leaves the result unchanged and flags the piece as rejected.
+    The report of the last call is stored in `last_report` (a dict, or a list of
+    dicts for batched inputs).
     Args:
         type (str): the type of postprocessing to apply. Either "minimal" or "dbn". Default is "minimal".
         fps (int): the frames per second of the model framewise predictions. Default is 50.
+        clean (bool): whether to fix and quality-gate the beatmap. Default is True.
+        **gate_kwargs: quality gate thresholds passed to `fix_beatmap`.
     """
 
-    def __init__(self, type: str = "minimal", fps: int = 50):
+    def __init__(
+        self, type: str = "minimal", fps: int = 50, clean: bool = True, **gate_kwargs
+    ):
         assert type in ["minimal", "dbn"]
+        unknown = set(gate_kwargs) - set(GATE_DEFAULTS)
+        if unknown:
+            raise TypeError(f"Unknown gate arguments: {sorted(unknown)}")
         self.type = type
         self.fps = fps
+        self.clean = clean
+        self.gate_kwargs = gate_kwargs
+        self.last_report = None
         if type == "dbn":
             from madmom.features.downbeats import DBNDownBeatTrackingProcessor
 
@@ -74,6 +91,11 @@ class Postprocessor:
         else:
             raise ValueError("Invalid postprocessing type")
 
+        if self.clean:
+            postp_beat, postp_downbeat = self.fix(
+                postp_beat, postp_downbeat, beat, downbeat, padding_mask, batched
+            )
+
         # remove the batch dimension if it was added
         if not batched:
             postp_beat = postp_beat[0]
@@ -81,6 +103,28 @@ class Postprocessor:
 
         # update the model prediction dict
         return postp_beat, postp_downbeat
+
+    def fix(self, postp_beat, postp_downbeat, beat, downbeat, padding_mask, batched):
+        """Run `fix_beatmap` on each piece and store the reports in `last_report`."""
+        beat_logits = beat.detach().float().cpu().numpy()
+        downbeat_logits = downbeat.detach().float().cpu().numpy()
+        mask = padding_mask.detach().cpu().numpy().astype(bool)
+
+        def fix_item(i):
+            return fix_beatmap(
+                postp_beat[i],
+                postp_downbeat[i],
+                beat_logits[i][mask[i]],
+                downbeat_logits[i][mask[i]],
+                fps=self.fps,
+                **self.gate_kwargs,
+            )
+
+        with ThreadPoolExecutor() as executor:
+            results = list(executor.map(fix_item, range(len(postp_beat))))
+        reports = [r[2] for r in results]
+        self.last_report = reports if batched else reports[0]
+        return tuple(r[0] for r in results), tuple(r[1] for r in results)
 
     def postp_minimal(self, beat, downbeat, padding_mask):
         # concatenate beat and downbeat in the same tensor of shape (B, T, 2)

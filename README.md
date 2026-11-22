@@ -57,6 +57,19 @@ for gpu in {0..3}; do beat_this input_dir -o output_dir --touch-first --skip-exi
 ```
 If you want to use the DBN for postprocessing, add `--dbn`. The DBN parameters are the default ones from madmom. This requires installing the `madmom` package (with `pip install git+https://github.com/CPJKU/madmom.git`, as the current version on PyPI only supports Python<3.10 and numpy<1.20).
 
+#### Beatmap fixing and quality gate (default)
+By default, the output is fixed into a strict 4/4 beatmap tuned for dance music (house, techno, disco, funk, ...):
+- It always starts on a downbeat, because pickup beats are dropped.
+- Doubled hits are removed, and missing beats and beatless breakdowns of up to 64 beats are bridged. Beat times are never shifted, and tempo drift is allowed.
+- Downbeats fall on every 4th beat, with a single consistent bar phase.
+
+A `.qc.json` report is written next to each `.beats` file.
+
+Some tracks do not fit this model, for example odd meters, edits that break the bar phase, tempos outside about 75–200 BPM, or unbridgeable gaps. These are **not repaired**. Their report has `"status": "rejected"` with the reasons, and the unfixed output is written. To handle rejected tracks differently:
+- `--skip-rejected` writes no `.beats` file for them.
+- `--qc-report qc.tsv` writes a summary table of all processed files.
+- `--no-clean` gives the plain model output.
+
 ### Python class
 
 If you are a Python user, you can directly use the `beat_this.inference` module.
@@ -77,6 +90,8 @@ from beat_this.utils import save_beat_tsv
 outpath = "path/to/output.beats"
 save_beat_tsv(beats, downbeats, outpath)
 ```
+The beatmap fixing described above is on by default. After each call, `file2beats.last_report` holds the quality report. Check `last_report["status"]`, which is `"ok"` or `"rejected"`. Pass `clean=False` for the plain model output. Gate thresholds can be passed as keyword arguments, for example `File2Beats(min_beats=32, ioi_range=(0.25, 0.8))`; see `beat_this.model.beatmap_fix.GATE_DEFAULTS`.
+
 If you already have an audio tensor loaded, instead of `File2Beats`, use `Audio2Beats` and pass the tensor and its sample rate. We also provide `Audio2Frames` for framewise logits and `Spect2Frames` for spectrogram inputs.
 
 
