@@ -17,7 +17,7 @@ authors = [
     {name = "Francesco Foscarin", email = "francesco.foscarin@jku.at"},
     {name = "Jan Schlüter", email = "jan.schlueter@jku.at"},
 ]
-requires-python = ">=3"
+requires-python = ">=3.9"
 dependencies = [
     "numpy>=1.20",
     "torch>=2",
